@@ -1,3 +1,35 @@
 # HL7 FHIR Bridge
 
 A .NET 10 bridge that will convert HL7 v2 messages (ADT, ORM, ORU) into FHIR R4 resources using the Firely SDK (`Hl7.Fhir.R4`). The solution is currently scaffolding only: `Hl7FhirBridge.Core` holds a minimal HL7 v2 segment parser, `Hl7FhirBridge.Cli` prints a message's segments and type, and `Hl7FhirBridge.Core.Tests` checks parsing against the files in `samples/`. **All data in this repository, including every patient, provider, and identifier in `samples/`, is synthetic and does not describe real people.**
+
+## The HL7 v2 parser
+
+I wrote my own small v2 parser instead of pulling in a library. It has no package dependencies. It handles the parts of v2 that real ORU and ORM traffic actually uses, and it's covered by focused unit tests.
+
+### How it's organized
+
+| File | What it does |
+|---|---|
+| `Hl7Delimiters.cs` | Reads the five delimiters (`\|`, `^`, `~`, `\`, `&`) from MSH-1 and MSH-2. Nothing else in the code assumes the defaults. Every class asks this one. |
+| `Hl7Escape.cs` | Decodes the delimiter escapes (`\F\`, `\S\`, `\T\`, `\R\`, `\E\`) using whatever delimiters the message declared. |
+| `Hl7Field.cs` | One field and the levels below it (`Hl7Field`, `Hl7Repetition`, `Hl7Component`): repetitions, components and subcomponents. |
+| `Hl7Segment.cs` | One segment: its fields, plus the MSH numbering quirk (MSH-1 is the field separator itself, so every MSH field is offset by one). |
+| `Hl7Message.cs` | Splits raw text into segments and exposes `AllSegments`, `Segments("OBX")` and `MessageType`. |
+
+### What happens on a parse
+
+1. The text is split into segments on `\r`, `\n` or `\r\n`.
+2. The delimiters are read from the start of the first MSH segment.
+3. Each segment is split into fields on `|`, and each field into repetitions (`~`), components (`^`) and subcomponents (`&`). All of this happens once, when the message is parsed.
+4. Escape sequences are decoded last, and only on a single leaf value.
+
+For example, `pid.GetComponent(5, 2)` on `Doe^Jane^Marie` reads the first repetition and returns its second component, `Jane`. Asking for component 9 returns `""` rather than throwing. Missing trailing fields are normal in v2, so the API never throws and never returns null for a missing value.
+
+### Why escapes are decoded last
+
+Take an OBX-5 of `Na\S\K ratio`. The sender escaped the `^` because it's literal text, not a separator. If the parser decoded first, that would become `Na^K ratio`, and the next split would wrongly cut it into two components. So the rule is to split on structure first, then decode the leaves. That's also why `GetField(9)` on MSH returns the raw `ORU^R01^ORU_R01`: it still has structure. To get a clean value, go down to `GetComponent`.
+
+### Things to know when using it
+
+- `GetComponent` and `GetSubcomponent` read the first repetition. For repeating fields such as PID-3 with several identifiers, loop over `GetRepetitions(3)`.
+- Hex (`\X..\`) and formatting (`\.br\`, `\H\`) escapes are passed through unchanged for now.
