@@ -1,61 +1,51 @@
 namespace Hl7FhirBridge.Core;
 
 /// <summary>
-/// A minimal HL7 v2 message: an ordered list of segments split on '|'.
-/// Components (^), repetitions (~) and escapes (\) are not parsed yet.
+/// An HL7 v2 message: message > segments > fields > repetitions > components > subcomponents.
+/// Delimiters come from the first MSH segment (defaults <c>|^~\&amp;</c> if there is none).
 /// </summary>
 public sealed class Hl7Message
 {
     private static readonly string[] SegmentSeparators = ["\r\n", "\r", "\n"];
 
-    public IReadOnlyList<Hl7Segment> Segments { get; }
+    public Hl7Delimiters Delimiters { get; }
 
-    private Hl7Message(IReadOnlyList<Hl7Segment> segments) => Segments = segments;
+    /// <summary>Every segment, in message order.</summary>
+    public IReadOnlyList<Hl7Segment> AllSegments { get; }
+
+    private Hl7Message(Hl7Delimiters delimiters, IReadOnlyList<Hl7Segment> segments)
+    {
+        Delimiters = delimiters;
+        AllSegments = segments;
+    }
 
     /// <summary>Segment names in message order, e.g. MSH, PID, OBR.</summary>
-    public IEnumerable<string> SegmentNames => Segments.Select(s => s.Name);
+    public IEnumerable<string> SegmentNames => AllSegments.Select(s => s.Name);
 
-    /// <summary>MSH-9 (message type) as raw text, e.g. "ORU^R01^ORU_R01". Null if missing.</summary>
-    public string? MessageType => Segments.FirstOrDefault(s => s.Name == "MSH")?.GetField(9);
+    /// <summary>Every segment named <paramref name="name"/>, in order. Empty if there are none.</summary>
+    public IReadOnlyList<Hl7Segment> Segments(string name) =>
+        AllSegments.Where(s => s.Name == name).ToList();
+
+    /// <summary>MSH-9 (message type) as raw text, e.g. "ORU^R01^ORU_R01", or "" if missing.</summary>
+    public string MessageType =>
+        AllSegments.FirstOrDefault(s => s.Name == "MSH")?.GetField(9) ?? string.Empty;
 
     public static Hl7Message Parse(string raw)
     {
         ArgumentNullException.ThrowIfNull(raw);
 
-        var segments = raw
+        var lines = raw
             .Split(SegmentSeparators, StringSplitOptions.None)
             .Where(line => !string.IsNullOrWhiteSpace(line))
-            .Select(line => new Hl7Segment(line.Split('|')))
             .ToList();
 
-        return new Hl7Message(segments);
+        var msh = lines.FirstOrDefault(IsMshLine);
+        var delimiters = msh is null ? Hl7Delimiters.Default : Hl7Delimiters.FromMshLine(msh);
+
+        var segments = lines.Select(line => Hl7Segment.Parse(line, delimiters)).ToList();
+        return new Hl7Message(delimiters, segments);
     }
-}
 
-public sealed class Hl7Segment
-{
-    /// <summary>Raw split on '|'. Index 0 is the segment name.</summary>
-    public IReadOnlyList<string> Fields { get; }
-
-    public string Name => Fields[0];
-
-    internal Hl7Segment(string[] fields) => Fields = fields;
-
-    /// <summary>
-    /// Returns field <paramref name="number"/> using HL7 numbering, or null if it is absent.
-    /// In MSH the '|' after the name is MSH-1, so MSH-n is at split index n-1.
-    /// In every other segment, field n is at split index n.
-    /// </summary>
-    public string? GetField(int number)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThan(number, 1);
-
-        if (Name == "MSH")
-        {
-            if (number == 1) return "|";
-            number -= 1;
-        }
-
-        return number < Fields.Count ? Fields[number] : null;
-    }
+    private static bool IsMshLine(string line) =>
+        line.Length >= 4 && line.StartsWith("MSH", StringComparison.Ordinal);
 }

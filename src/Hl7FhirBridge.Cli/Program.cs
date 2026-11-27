@@ -15,8 +15,8 @@ if (!File.Exists(path))
 
 var message = Hl7Message.Parse(File.ReadAllText(path));
 
-Console.WriteLine($"Message type (MSH-9): {message.MessageType ?? "(missing)"}");
-Console.WriteLine($"Segments ({message.Segments.Count}):");
+Console.WriteLine($"Message type (MSH-9): {(message.MessageType.Length > 0 ? message.MessageType : "(missing)")}");
+Console.WriteLine($"Segments ({message.AllSegments.Count}):");
 foreach (var name in message.SegmentNames)
 {
     Console.WriteLine($"  {name}");
