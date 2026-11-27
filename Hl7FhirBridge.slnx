@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Hl7FhirBridge.Cli/Hl7FhirBridge.Cli.csproj" />
+    <Project Path="src/Hl7FhirBridge.Core/Hl7FhirBridge.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Hl7FhirBridge.Core.Tests/Hl7FhirBridge.Core.Tests.csproj" />
+  </Folder>
+</Solution>

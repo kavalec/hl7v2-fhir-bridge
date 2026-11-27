@@ -1,0 +1,8 @@
+MSH|^~\&|LABSYS|SYNTH_LAB|FHIRBRIDGE|SYNTH_HOSP|20261127093000||ORU^R01^ORU_R01|MSG00001|P|2.5.1
+PID|1||100456^^^SYNTH_HOSP^MR||Doe^Jane^Marie||19850412|F|||123 Main St^^Bangor^ME^04401^USA||(207)555-0199
+PV1|1|O
+ORC|RE|ORD1001|LAB5001|||||||||1234567893^Smith^Alan^^^^^^NPI
+OBR|1|ORD1001|LAB5001|51990-0^Basic metabolic panel - Blood^LN|||20261127080000|||||||||1234567893^Smith^Alan^^^^^^NPI||||||20261127091500|||F
+OBX|1|NM|2345-7^Glucose [Mass/volume] in Serum or Plasma^LN||95|mg/dL^mg/dL^UCUM|70-99|N|||F|||20261127080000
+OBX|2|NM|2951-2^Sodium [Moles/volume] in Serum or Plasma^LN||140|mmol/L^mmol/L^UCUM|136-145|N|||F|||20261127080000
+OBX|3|NM|2823-3^Potassium [Moles/volume] in Serum or Plasma^LN||4.1|mmol/L^mmol/L^UCUM|3.5-5.1|N|||F|||20261127080000
