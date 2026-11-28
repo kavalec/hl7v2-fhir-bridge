@@ -203,10 +203,14 @@ public class ObservationMapperTests
 
 public class PatientMapperTests
 {
-    private static Patient Map(string pidLine) =>
-        PatientMapper.Map(
-            Hl7Message.Parse("MSH|^~\\&|A|B|C|D|20261127||ORU^R01|1|P|2.5.1\r" + pidLine).Segments("PID").Single(),
-            new MappingContext());
+    private static Patient Map(string pidLine) => MapWithContext(pidLine).Patient;
+
+    private static (Patient Patient, MappingContext Context) MapWithContext(string pidLine)
+    {
+        var context = new MappingContext();
+        var pid = Hl7Message.Parse("MSH|^~\\&|A|B|C|D|20261127||ORU^R01|1|P|2.5.1\r" + pidLine).Segments("PID").Single();
+        return (PatientMapper.Map(pid, context), context);
+    }
 
     [Fact]
     public void OneIdentifierPerPid3Repetition()
@@ -218,12 +222,38 @@ public class PatientMapperTests
             patient.Identifier.Select(i => (i.Value, i.System, i.Type.Coding.Single().Code)));
     }
 
+    // HL7 v2-to-FHIR ConceptMap table-hl70001-to-administrative-gender.
     [Theory]
-    [InlineData("M", AdministrativeGender.Male)]
     [InlineData("F", AdministrativeGender.Female)]
+    [InlineData("M", AdministrativeGender.Male)]
     [InlineData("O", AdministrativeGender.Other)]
     [InlineData("U", AdministrativeGender.Unknown)]
-    [InlineData("A", AdministrativeGender.Unknown)]
-    public void Gender_FromPid8(string v2, AdministrativeGender expected) =>
-        Assert.Equal(expected, Map($"PID|1||1||Doe^J||19850412|{v2}").Gender);
+    [InlineData("A", AdministrativeGender.Other)]
+    [InlineData("N", AdministrativeGender.Other)]
+    [InlineData("f", AdministrativeGender.Female)]
+    public void Gender_TableCodes_MapPerIgWithoutWarning(string v2, AdministrativeGender expected)
+    {
+        var (patient, context) = MapWithContext($"PID|1||1||Doe^J||19850412|{v2}");
+
+        Assert.Equal(expected, patient.Gender);
+        Assert.Empty(context.Warnings);
+    }
+
+    [Fact]
+    public void Gender_CodeOutsideTable_IsUnknownWithWarning()
+    {
+        var (patient, context) = MapWithContext("PID|1||1||Doe^J||19850412|X");
+
+        Assert.Equal(AdministrativeGender.Unknown, patient.Gender);
+        Assert.Contains(context.Warnings, w => w.StartsWith("PID-8") && w.Contains("'X'"));
+    }
+
+    [Fact]
+    public void Gender_Empty_IsLeftUnsetWithoutWarning()
+    {
+        var (patient, context) = MapWithContext("PID|1||1||Doe^J||19850412|");
+
+        Assert.Null(patient.Gender);
+        Assert.Empty(context.Warnings);
+    }
 }

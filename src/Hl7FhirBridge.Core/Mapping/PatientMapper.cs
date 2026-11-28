@@ -19,7 +19,7 @@ public static class PatientMapper
             if (MapName(xpn) is { } name) patient.Name.Add(name);
         }
 
-        patient.Gender = MapGender(pid.GetField(8));
+        patient.Gender = MapGender(pid.GetField(8), context);
 
         var birth = pid.GetField(7);
         if (birth.Length > 0)
@@ -77,18 +77,24 @@ public static class PatientMapper
     }
 
     /// <summary>
-    /// PID-8. M/F/O/U map directly and any other code is unknown. An empty field leaves gender unset,
-    /// since the sender said nothing.
+    /// PID-8 (HL7 table 0001), following the HL7 v2-to-FHIR ConceptMap table-hl70001-to-administrative-gender:
+    /// F, M, O and U map directly, and A (ambiguous) and N (not applicable) map to other. An empty field
+    /// leaves gender unset, since the sender said nothing. A code outside the table maps to unknown, with a warning.
     /// </summary>
-    internal static AdministrativeGender? MapGender(string v2) =>
-        v2.Trim().ToUpperInvariant() switch
+    internal static AdministrativeGender? MapGender(string v2, MappingContext context)
+    {
+        switch (v2.Trim().ToUpperInvariant())
         {
-            "" => null,
-            "M" => AdministrativeGender.Male,
-            "F" => AdministrativeGender.Female,
-            "O" => AdministrativeGender.Other,
-            _ => AdministrativeGender.Unknown,
-        };
+            case "": return null;
+            case "F": return AdministrativeGender.Female;
+            case "M": return AdministrativeGender.Male;
+            case "O" or "A" or "N": return AdministrativeGender.Other;
+            case "U": return AdministrativeGender.Unknown;
+            default:
+                context.Warn($"PID-8: '{v2}' is not in HL7 table 0001. Mapped to unknown.");
+                return AdministrativeGender.Unknown;
+        }
+    }
 
     /// <summary>XAD: .1 street, .2 other designation, .3 city, .4 state, .5 zip, .6 country.</summary>
     private static Address? MapAddress(Hl7Repetition xad)

@@ -60,5 +60,5 @@ The Bundle JSON goes to stdout and warnings go to stderr.
 
 - A v2 time with no seconds (`202611270900`) becomes `09:00:00`, because a FHIR dateTime with a time must include seconds. A date-only value stays a date.
 - OBX-6 units default to UCUM when OBX-6.3 is empty. A named system such as `99LOCAL` is kept as `urn:hl7v2:codesystem:99LOCAL`.
-- An empty PID-8 leaves gender unset. Only a code that is present but unrecognized maps to `unknown`.
+- PID-8 follows the IG's `table-hl70001-to-administrative-gender` map: F, M, O and U map directly, and A (ambiguous) and N (not applicable) map to `other`. An empty PID-8 leaves gender unset. A code outside table 0001 maps to `unknown` with a warning.
 - An empty OBX-3 or OBR-4 leaves `code` null with a warning. FHIR requires `code`, so the Firely validator flags the Bundle, and the tests check that it does.
