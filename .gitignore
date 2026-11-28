@@ -9,3 +9,9 @@ obj/
 
 # Test results
 TestResults/
+
+# Local CLI output
+/bundle.json
+
+# Downloaded HL7 v2-to-FHIR IG (local reference only)
+/docs/
