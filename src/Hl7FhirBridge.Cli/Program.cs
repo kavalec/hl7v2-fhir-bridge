@@ -133,9 +133,16 @@ catch (TaskCanceledException)
 
 static void PrintTable(IReadOnlyList<TransactionEntryResult> results)
 {
-    string[] header = ["Resource", "Status", "Server ID"];
+    string[] header = ["Resource", "Method", "Status", "Version", "Server ID"];
     var rows = results
-        .Select(r => new[] { r.ResourceType, $"{r.Status} {(r.Created ? "created" : r.Status == 200 ? "existing" : "")}".TrimEnd(), r.ServerId ?? "(none)" })
+        .Select(r => new[]
+        {
+            r.ResourceType,
+            r.Method,
+            r.Outcome == r.Status.ToString() ? r.Outcome : $"{r.Status} {r.Outcome}",
+            r.Version ?? "-",
+            r.ServerId ?? "(none)",
+        })
         .ToList();
     var widths = Enumerable.Range(0, header.Length)
         .Select(c => rows.Select(r => r[c].Length).Append(header[c].Length).Max())
@@ -147,8 +154,8 @@ static void PrintTable(IReadOnlyList<TransactionEntryResult> results)
     Console.WriteLine(Line(widths.Select(w => new string('-', w)).ToArray()));
     foreach (var row in rows) Console.WriteLine(Line(row));
 
-    var created = results.Count(r => r.Created);
-    Console.WriteLine($"{results.Count} entries: {created} created, {results.Count(r => r.Status == 200)} already existed.");
+    int Count(string outcome) => results.Count(r => r.Outcome == outcome);
+    Console.WriteLine($"{results.Count} entries: {Count("created")} created, {Count("updated")} updated, {Count("existing")} already existed.");
 }
 
 static int Fail(string message)

@@ -43,23 +43,29 @@ Take an OBX-5 of `Na\S\K ratio`. The sender escaped the `^` because it's literal
 | ORU^R01 | Patient (PID), the ordering Practitioner (OBR-16), a DiagnosticReport per OBR, an Observation per OBX. Each OBX belongs to the OBR before it. |
 | ORM^O01 | Patient (PID), and for each ORC + OBR the requesting Practitioner (ORC-12, falling back to OBR-16) and a ServiceRequest. |
 
-Every entry is `POST <ResourceType>` with a `urn:uuid:` fullUrl. `subject`, `result` and `requester` point at those fullUrls, so the server resolves them inside the transaction.
+Every entry has a `urn:uuid:` fullUrl, and how it is written depends on its type (see below).
 
-### Conditional create
+### Write strategy and corrections
 
-Every entry has `request.ifNoneExist = identifier=<system>|<value>`, so posting the same message twice creates nothing the second time: the server matches the existing resource and answers `200` instead of `201`. FHIR search characters (`\ | , $`) are backslash-escaped, then the whole token is percent-encoded.
+Every write is keyed on an identifier, so posting the same message twice creates nothing new. What happens to an existing resource depends on who owns the data:
 
-| Resource | Matched on |
-|---|---|
-| Patient | its first PID-3 identifier |
-| Practitioner | its NPI (`http://hl7.org/fhir/sid/us-npi`) when XCN.9 or XCN.13 is `NPI`, otherwise its XCN.1 ID with the XCN.9 authority |
-| ServiceRequest | placer order number |
-| DiagnosticReport | filler order number |
-| Observation | a generated identifier: the filler system, with value `<filler number>-<OBX-3 code>`, plus `-<OBX-4>` when there is a sub-ID |
+| Resource | Request | Keyed on | On a re-post |
+|---|---|---|---|
+| Patient | `POST Patient` + `ifNoneExist` | its first PID-3 identifier | left unchanged (`200 existing`) |
+| Practitioner | `POST Practitioner` + `ifNoneExist` | its NPI (`http://hl7.org/fhir/sid/us-npi`) when XCN.9 or XCN.13 is `NPI`, otherwise XCN.1 with the XCN.9 authority | left unchanged |
+| ServiceRequest | `PUT ServiceRequest/<id>` | placer order number | replaced (`200 updated`) |
+| DiagnosticReport | `PUT DiagnosticReport/<id>` | filler order number | replaced |
+| Observation | `PUT Observation/<id>` | `<filler number>-<OBX-3 code>`, plus `-<OBX-4>` when there is a sub-ID, under the filler system | replaced |
 
-A resource with no identifier that has both a system and a value gets no `ifNoneExist` and a warning, because a new copy is created on every post. The same Practitioner ordering several tests is added only once.
+- **Patient and Practitioner are created once and never overwritten.** The lab isn't the source of truth for demographics. `ifNoneExist` is `identifier=<system>|<value>`, with FHIR search characters (`\ | , $`) backslash-escaped and then percent-encoded. If more than one resource on the server already matches, the server answers `412` and the CLI says `more than one <Type> matches identifier <system>|<value>`.
+- **Orders and results are overwritten by the latest message.** A corrected ORU (OBR-25 `C`, OBX-11 `C`) replaces the original DiagnosticReport and Observations in place. The server keeps the old content as earlier versions, so the hemoglobin Observation goes from version 1 (`final`, 10.9) to version 2 (`corrected`, 11.4) with the same server ID.
+- **IDs are calculated, not assigned by the server.** `<id>` is a version 5 UUID of `Type|system|value` (`Mapping/DeterministicId.cs`), so every message about the same order or result writes to the same resource. Resources written this way are linked by `Type/<id>`. Patient and Practitioner, being POSTs, are linked by their `urn:uuid:` fullUrl, which the server swaps for the real ID.
 
-Conditional create never changes a resource that already exists. If a lab resends a report with corrected results (OBX-11 `C`), the existing DiagnosticReport is matched and left as it was. Handling corrections needs conditional update (`PUT <Type>?identifier=...`), which isn't built yet.
+**Why not `PUT Observation?identifier=...` (conditional update)?** That was the first design. Firely Server doesn't swap `urn:uuid` links that point at conditional-update entries, so a DiagnosticReport's `result` was saved with dead `urn:uuid:` links. Reordering entries doesn't help, and Firely rejects conditional references (`Observation?identifier=...` used as a link) with a 412. Calculated IDs avoid the problem on any server, because there's nothing left to resolve. The catch is that the server must accept client-chosen IDs: Firely and HAPI do, and some production servers don't.
+
+**Assumption: a corrected ORU re-sends every OBX of the order**, as HL7 v2 expects, not just the changed ones. Each post replaces the DiagnosticReport, so its `result` list is whatever the latest message contains. An OBX left out of a correction is dropped from the report's `result`, but its Observation isn't deleted and keeps its last value.
+
+A resource with no identifier that has both a system and a value is sent as a plain `POST`, with a warning, because a new copy is created on every post. The same Practitioner ordering several tests is added only once.
 
 ### Orders and placer/filler identifiers
 
@@ -86,8 +92,9 @@ ServiceRequest also maps ORC-1 to `status` (NW active, CA or DC revoked, HD on-h
 | `DiagnosticReportMapper.cs` | OBR: status, code, placer and filler identifiers, `basedOn`, effective time and issued. |
 | `ServiceRequestMapper.cs` | ORC + OBR: status, intent, code, priority, authoredOn, placer and filler identifiers, ordering provider. |
 | `OrderIdentifiers.cs` | Placer and filler identifier rules, and which MSH field is which facility. |
-| `ConditionalCreate.cs` | Builds the `ifNoneExist` query. |
-| `TransactionBuilder.cs` | Adds conditional-create entries and handles duplicate identifiers. |
+| `IdentifierQuery.cs` | Builds the `identifier=<system>\|<value>` query used by `ifNoneExist`. |
+| `DeterministicId.cs` | Calculates a resource ID (UUID v5) from its type and identifier. |
+| `TransactionBuilder.cs` | Holds the write strategy per resource type, adds entries, and handles duplicate identifiers. |
 | `OruR01Mapper.cs`, `OrmO01Mapper.cs` | Assemble each Bundle. Each takes `MappingOptions` and an ID generator (tests pass deterministic GUIDs). |
 | `MessageTypes.cs` | Picks the mapper from MSH-9. |
 | `FhirJson.cs` | FHIR JSON through the Firely SDK's System.Text.Json converters. |
@@ -110,7 +117,7 @@ dotnet run --project src/Hl7FhirBridge.Cli -- post     samples/oru_r01_cbc_abnor
 dotnet run --project src/Hl7FhirBridge.Cli -- segments samples/oru_r01_cbc_abnormal.hl7   # segment list only
 ```
 
-Mapping warnings and the server URL go to stderr, so stdout stays clean JSON or a clean table. `post` prints one row per entry: resource type, status (`201 created` or `200 existing`) and server ID as `Type/id`. Absolute locations (Firely) and relative ones (HAPI) both reduce to `Type/id`. If the server rejects the request, its OperationOutcome issues are printed one per line. `validate` exits with 2 when the server reports errors.
+Mapping warnings and the server URL go to stderr, so stdout stays clean JSON or a clean table. `post` prints one row per entry: resource type, method, status (`201 created`, `200 updated` for a PUT, or `200 existing` for a POST that matched), version and server ID as `Type/id`. The version is whatever the server puts after `_history/` (or in the ETag). HAPI counts 1, 2, 3 and Firely uses GUIDs. Absolute locations (Firely) and relative ones (HAPI) both reduce to `Type/id`. If the server rejects the request, its OperationOutcome issues are printed one per line. `validate` exits with 2 when the server reports errors.
 
 The server URL is chosen in this order:
 
@@ -127,7 +134,7 @@ Public test servers are open to everyone and get reset from time to time. Post o
 
 ### Live integration test
 
-One test posts the CBC ORU twice and checks that the second post answers `200` for every entry. It is skipped unless `FHIR_INTEGRATION=1`, so CI never depends on a public server:
+Two tests talk to a live server. One posts the CBC ORU twice and checks that the second post creates nothing. The other posts the abnormal ORU and then the corrected one, and checks that the hemoglobin Observation keeps its server ID, now has two versions, and reads back as `corrected` with 11.4, and that the DiagnosticReport is `corrected` and still links to the same three Observations. Each run gives the MRN, filler number and NPI a unique suffix, so leftovers on a public server can't match and can't cause a 412. Both are skipped unless `FHIR_INTEGRATION=1`, so CI never depends on a public server:
 
 ```
 FHIR_INTEGRATION=1 dotnet test --filter Category=Integration

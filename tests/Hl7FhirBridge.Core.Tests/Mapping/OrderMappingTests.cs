@@ -212,18 +212,20 @@ public class OrmO01MapperTests
         Assert.Equal((PractitionerMapper.NpiSystem, "1234567893"), (npi.System, npi.Value));
     }
 
+    private static string Id(string type, string system, string value) => DeterministicId.For(type, new Identifier(system, value));
+
     [Fact]
-    public void Sample_EveryEntryIsConditionalCreate()
+    public void Sample_WriteStrategyPerResourceType()
     {
         var bundle = new OrmO01Mapper().Map(Messages.Sample("orm_o01_new_order.hl7")).Bundle;
 
         Assert.Equal(
             [
-                "identifier=urn%3Ahl7v2%3Aassigning-authority%3ASYNTH_HOSP%7C200789",
-                "identifier=http%3A%2F%2Fhl7.org%2Ffhir%2Fsid%2Fus-npi%7C1234567893",
-                "identifier=urn%3Ahl7v2%3Aplacer%3ASYNTH_HOSP%7CORD2001",
+                (Bundle.HTTPVerb.POST, "Patient", "identifier=urn%3Ahl7v2%3Aassigning-authority%3ASYNTH_HOSP%7C200789"),
+                (Bundle.HTTPVerb.POST, "Practitioner", "identifier=http%3A%2F%2Fhl7.org%2Ffhir%2Fsid%2Fus-npi%7C1234567893"),
+                (Bundle.HTTPVerb.PUT, $"ServiceRequest/{Id("ServiceRequest", "urn:hl7v2:placer:SYNTH_HOSP", "ORD2001")}", (string)null),
             ],
-            bundle.Entry.Select(e => e.Request.IfNoneExist));
+            bundle.Entry.Select(e => (e.Request.Method.Value, e.Request.Url, e.Request.IfNoneExist)));
     }
 
     [Fact]
@@ -262,6 +264,10 @@ public class OrmO01MapperTests
 
 public class OruOrderLinkTests
 {
+    private const string Filler = "urn:hl7v2:filler:SYNTH_LAB";
+
+    private static string Id(string type, string system, string value) => DeterministicId.For(type, new Identifier(system, value));
+
     private static Bundle Cbc() => new OruR01Mapper(newId: Messages.SequentialIds()).Map(Messages.Sample("oru_r01_cbc_abnormal.hl7")).Bundle;
 
     [Fact]
@@ -303,30 +309,87 @@ public class OruOrderLinkTests
     }
 
     [Fact]
-    public void EveryEntryIsConditionalCreate()
+    public void WriteStrategyPerResourceType()
     {
+        // Demographics: create once, never overwrite. Clinical results: conditional update, so a corrected
+        // message replaces the original.
         var bundle = Cbc();
 
         Assert.Equal(
             [
-                "identifier=urn%3Ahl7v2%3Aassigning-authority%3ASYNTH_HOSP%7C200789",
-                "identifier=http%3A%2F%2Fhl7.org%2Ffhir%2Fsid%2Fus-npi%7C1234567893",
-                "identifier=urn%3Ahl7v2%3Afiller%3ASYNTH_LAB%7CLAB5002",
-                "identifier=urn%3Ahl7v2%3Afiller%3ASYNTH_LAB%7CLAB5002-718-7",
-                "identifier=urn%3Ahl7v2%3Afiller%3ASYNTH_LAB%7CLAB5002-6690-2",
-                "identifier=urn%3Ahl7v2%3Afiller%3ASYNTH_LAB%7CLAB5002-777-3",
+                (Bundle.HTTPVerb.POST, "Patient", "identifier=urn%3Ahl7v2%3Aassigning-authority%3ASYNTH_HOSP%7C200789"),
+                (Bundle.HTTPVerb.POST, "Practitioner", "identifier=http%3A%2F%2Fhl7.org%2Ffhir%2Fsid%2Fus-npi%7C1234567893"),
+                (Bundle.HTTPVerb.PUT, $"DiagnosticReport/{Id("DiagnosticReport", Filler, "LAB5002")}", (string)null),
+                (Bundle.HTTPVerb.PUT, $"Observation/{Id("Observation", Filler, "LAB5002-718-7")}", null),
+                (Bundle.HTTPVerb.PUT, $"Observation/{Id("Observation", Filler, "LAB5002-6690-2")}", null),
+                (Bundle.HTTPVerb.PUT, $"Observation/{Id("Observation", Filler, "LAB5002-777-3")}", null),
             ],
-            bundle.Entry.Select(e => e.Request.IfNoneExist));
-        Assert.All(bundle.Entry, e => Assert.Equal(Bundle.HTTPVerb.POST, e.Request.Method));
+            bundle.Entry.Select(e => (e.Request.Method.Value, e.Request.Url, e.Request.IfNoneExist)));
+    }
+
+    [Fact]
+    public void References_UseTypeIdForPutEntries_AndUrnUuidForPostEntries()
+    {
+        // A server must resolve urn:uuid references to POST entries. Entries written by ID are linked by
+        // Type/id, so there's nothing to resolve (Firely doesn't resolve urn:uuid links to PUT entries).
+        var bundle = Cbc();
+        var report = bundle.Resources<DiagnosticReport>().Single();
+
+        Assert.All(bundle.Entry, e => Assert.StartsWith("urn:uuid:", e.FullUrl));
+        Assert.Equal(
+            bundle.Resources<Observation>().Select(o => $"Observation/{o.Id}"),
+            report.Result.Select(r => r.Reference));
+        Assert.Equal(bundle.EntryFor<Patient>().FullUrl, report.Subject.Reference);
+        Assert.All(bundle.Resources<Observation>(), o => Assert.Equal(bundle.EntryFor<Patient>().FullUrl, o.Subject.Reference));
+    }
+
+    [Fact]
+    public void Ids_AreStableAcrossRuns()
+    {
+        Assert.Equal(Cbc().Entry.Select(e => e.Request.Url), Cbc().Entry.Select(e => e.Request.Url));
     }
 }
 
-public class ConditionalCreateTests
+public class CorrectedResultTests
+{
+    private static Bundle Corrected() => new OruR01Mapper().Map(Messages.Sample("oru_r01_cbc_corrected.hl7")).Bundle;
+
+    [Fact]
+    public void Obr25C_MakesReportCorrected()
+    {
+        Assert.Equal(DiagnosticReport.DiagnosticReportStatus.Corrected, Corrected().Resources<DiagnosticReport>().Single().Status);
+    }
+
+    [Fact]
+    public void Obx11C_MakesHemoglobinCorrectedWithNewValue_OthersStayFinal()
+    {
+        var observations = Corrected().Resources<Observation>().ToDictionary(o => o.Code.Coding.Single().Code);
+
+        var hgb = observations["718-7"];
+        Assert.Equal(ObservationStatus.Corrected, hgb.Status);
+        Assert.Equal(11.4m, Assert.IsType<Quantity>(hgb.Value).Value);
+
+        Assert.Equal(ObservationStatus.Final, observations["6690-2"].Status);
+        Assert.Equal(ObservationStatus.Final, observations["777-3"].Status);
+    }
+
+    [Fact]
+    public void CorrectedMessage_TargetsTheSameResourcesAsTheOriginal()
+    {
+        // The conditional update URLs are what make a correction overwrite the original, so they must match.
+        static IEnumerable<string> Urls(string sample) =>
+            new OruR01Mapper().Map(Messages.Sample(sample)).Bundle.Entry.Select(e => e.Request.Url);
+
+        Assert.Equal(Urls("oru_r01_cbc_abnormal.hl7"), Urls("oru_r01_cbc_corrected.hl7"));
+    }
+}
+
+public class IdentifierQueryTests
 {
     [Fact]
     public void EncodesSystemAndValue()
     {
-        var query = ConditionalCreate.IfNoneExist(new Identifier("http://hl7.org/fhir/sid/us-npi", "1234567893"));
+        var query = IdentifierQuery.For(new Identifier("http://hl7.org/fhir/sid/us-npi", "1234567893"));
         Assert.Equal("identifier=http%3A%2F%2Fhl7.org%2Ffhir%2Fsid%2Fus-npi%7C1234567893", query);
     }
 
@@ -334,7 +397,7 @@ public class ConditionalCreateTests
     public void EscapesSearchSpecialCharactersThenPercentEncodes()
     {
         // FHIR search escaping first (\| \, \$ \\), then URL encoding of the whole token.
-        var query = ConditionalCreate.IfNoneExist(new Identifier("urn:x", @"A|B,C$D\E F"));
+        var query = IdentifierQuery.For(new Identifier("urn:x", @"A|B,C$D\E F"));
         Assert.Equal("identifier=urn%3Ax%7CA%5C%7CB%5C%2CC%5C%24D%5C%5CE%20F", query);
     }
 
@@ -345,7 +408,7 @@ public class ConditionalCreateTests
     [InlineData("urn:x", " ")]
     public void MissingSystemOrValue_GivesNull(string? system, string? value)
     {
-        Assert.Null(ConditionalCreate.IfNoneExist(new Identifier(system, value)));
+        Assert.Null(IdentifierQuery.For(new Identifier(system, value)));
     }
 }
 
@@ -381,23 +444,84 @@ public class ResultIdentifierTests
 
 public class TransactionBuilderTests
 {
-    [Fact]
-    public void ResourceWithoutIdentifier_HasNoIfNoneExistAndWarns()
+    [Theory]
+    [InlineData("Patient", WriteMode.CreateIfNoneExist)]
+    [InlineData("Practitioner", WriteMode.CreateIfNoneExist)]
+    [InlineData("Observation", WriteMode.UpdateById)]
+    [InlineData("DiagnosticReport", WriteMode.UpdateById)]
+    [InlineData("ServiceRequest", WriteMode.UpdateById)]
+    public void WriteStrategy_PerType(string type, WriteMode expected) => Assert.Equal(expected, WriteStrategy.For(type));
+
+    [Theory]
+    [InlineData(typeof(Patient))]
+    [InlineData(typeof(Practitioner))]
+    public void Demographics_PostWithIfNoneExist(Type resourceType)
     {
-        var context = new MappingContext();
-        var builder = new TransactionBuilder(Guid.NewGuid, context);
+        var builder = new TransactionBuilder(() => new Guid("00000000-0000-0000-0000-000000000009"), new MappingContext());
+        var resource = (Resource)Activator.CreateInstance(resourceType);
 
-        builder.Add(new Patient(), null);
+        var reference = builder.Add(resource, new Identifier("urn:x", "1"));
 
-        Assert.Null(builder.Bundle.Entry.Single().Request.IfNoneExist);
-        Assert.Contains(context.Warnings, w => w.StartsWith("Patient has no identifier"));
+        var entry = builder.Bundle.Entry.Single();
+        Assert.Equal((Bundle.HTTPVerb.POST, resource.TypeName, "identifier=urn%3Ax%7C1"),
+            (entry.Request.Method.Value, entry.Request.Url, entry.Request.IfNoneExist));
+        Assert.Null(resource.Id);
+        Assert.Equal("urn:uuid:00000000-0000-0000-0000-000000000009", entry.FullUrl);
+        Assert.Equal(entry.FullUrl, reference);
+    }
+
+    [Theory]
+    [InlineData(typeof(Observation))]
+    [InlineData(typeof(DiagnosticReport))]
+    [InlineData(typeof(ServiceRequest))]
+    public void ClinicalResources_PutById(Type resourceType)
+    {
+        var builder = new TransactionBuilder(Guid.NewGuid, new MappingContext());
+        var resource = (Resource)Activator.CreateInstance(resourceType);
+
+        var reference = builder.Add(resource, new Identifier("urn:x", "1"));
+
+        var entry = builder.Bundle.Entry.Single();
+        var id = DeterministicId.For(resource.TypeName, new Identifier("urn:x", "1"));
+        Assert.Equal(id, resource.Id);
+        Assert.Equal((Bundle.HTTPVerb.PUT, $"{resource.TypeName}/{id}", (string)null),
+            (entry.Request.Method.Value, entry.Request.Url, entry.Request.IfNoneExist));
+        Assert.Equal($"urn:uuid:{id}", entry.FullUrl);
+        Assert.Equal($"{resource.TypeName}/{id}", reference);
     }
 
     [Fact]
-    public void DuplicateIdentifier_NotReusable_DropsIfNoneExistOnSecondAndWarns()
+    public void IfNoneExist_IsUrlEncoded()
     {
-        // Two OBX with the same code and no sub-ID would collide. Sending two identical conditional creates
-        // in one transaction is an error on most servers, so the second goes without one.
+        var builder = new TransactionBuilder(Guid.NewGuid, new MappingContext());
+
+        builder.Add(new Patient(), new Identifier("urn:hl7v2:assigning-authority:SYNTH HOSP", "200|789"));
+
+        Assert.Equal("identifier=urn%3Ahl7v2%3Aassigning-authority%3ASYNTH%20HOSP%7C200%5C%7C789",
+            builder.Bundle.Entry.Single().Request.IfNoneExist);
+    }
+
+    [Theory]
+    [InlineData(typeof(Patient))]
+    [InlineData(typeof(Observation))]
+    public void ResourceWithoutIdentifier_IsPlainPostAndWarns(Type resourceType)
+    {
+        var context = new MappingContext();
+        var builder = new TransactionBuilder(Guid.NewGuid, context);
+        var resource = (Resource)Activator.CreateInstance(resourceType);
+
+        builder.Add(resource, null);
+
+        var request = builder.Bundle.Entry.Single().Request;
+        Assert.Equal((Bundle.HTTPVerb.POST, resource.TypeName, (string)null), (request.Method.Value, request.Url, request.IfNoneExist));
+        Assert.Contains(context.Warnings, w => w.StartsWith($"{resource.TypeName} has no identifier"));
+    }
+
+    [Fact]
+    public void DuplicateIdentifier_NotReusable_SecondIsPlainPostAndWarns()
+    {
+        // Two OBX with the same code and no sub-ID would collide. Two conditional writes on the same
+        // identifier in one transaction is an error on most servers, so the second is a plain POST.
         var context = new MappingContext();
         var builder = new TransactionBuilder(Guid.NewGuid, context);
         var id = new Identifier("urn:x", "1");
@@ -406,8 +530,10 @@ public class TransactionBuilderTests
         builder.Add(new Observation(), id);
 
         Assert.Equal(2, builder.Bundle.Entry.Count);
-        Assert.NotNull(builder.Bundle.Entry[0].Request.IfNoneExist);
-        Assert.Null(builder.Bundle.Entry[1].Request.IfNoneExist);
+        Assert.Equal((Bundle.HTTPVerb.PUT, $"Observation/{DeterministicId.For("Observation", id)}"),
+            (builder.Bundle.Entry[0].Request.Method.Value, builder.Bundle.Entry[0].Request.Url));
+        Assert.Equal((Bundle.HTTPVerb.POST, "Observation"),
+            (builder.Bundle.Entry[1].Request.Method.Value, builder.Bundle.Entry[1].Request.Url));
         Assert.Contains(context.Warnings, w => w.Contains("share identifier urn:x|1"));
     }
 
@@ -422,5 +548,33 @@ public class TransactionBuilderTests
 
         Assert.Equal(first, second);
         Assert.Single(builder.Bundle.Entry);
+    }
+}
+
+public class DeterministicIdTests
+{
+    [Fact]
+    public void V5_MatchesRfc4122ReferenceValue()
+    {
+        // uuid5(NAMESPACE_DNS, "www.example.com") as given by Python's uuid module and other implementations.
+        var dns = new Guid("6ba7b810-9dad-11d1-80b4-00c04fd430c8");
+        Assert.Equal(new Guid("2ed6657d-e927-568b-95e1-2665a8aea6a2"), DeterministicId.V5(dns, "www.example.com"));
+    }
+
+    [Fact]
+    public void SameInput_SameId_DifferentTypeOrValue_DifferentId()
+    {
+        var id = new Identifier("urn:hl7v2:filler:SYNTH_LAB", "LAB5002");
+
+        Assert.Equal(DeterministicId.For("DiagnosticReport", id), DeterministicId.For("DiagnosticReport", new Identifier(id.System, id.Value)));
+        Assert.NotEqual(DeterministicId.For("DiagnosticReport", id), DeterministicId.For("Observation", id));
+        Assert.NotEqual(DeterministicId.For("DiagnosticReport", id), DeterministicId.For("DiagnosticReport", new Identifier(id.System, "LAB5003")));
+    }
+
+    [Fact]
+    public void Id_IsAValidFhirId()
+    {
+        // FHIR ids: [A-Za-z0-9\-\.]{1,64}
+        Assert.Matches(@"^[A-Za-z0-9\-\.]{1,64}$", DeterministicId.For("Observation", new Identifier("urn:x", "a|b c")));
     }
 }

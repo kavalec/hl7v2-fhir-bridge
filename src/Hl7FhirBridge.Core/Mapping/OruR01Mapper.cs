@@ -48,9 +48,9 @@ public sealed class OruR01Mapper(MappingOptions? options = null, Func<Guid>? new
                     var observation = ObservationMapper.Map(segment, obrDateTime, context);
                     observation.Subject = subject;
                     if (ObservationMapper.ResultIdentifier(filler, segment) is { } id) observation.Identifier.Add(id);
-                    var fullUrl = builder.Add(observation, observation.Identifier.FirstOrDefault());
+                    var reference = builder.Add(observation, observation.Identifier.FirstOrDefault());
                     if (report is null) context.Warn($"OBX[{segment.GetField(1)}] comes before any OBR, so no DiagnosticReport lists it.");
-                    else report.Result.Add(new ResourceReference(fullUrl));
+                    else report.Result.Add(new ResourceReference(reference));
                     break;
             }
         }

@@ -29,7 +29,7 @@ public class OruR01MapperTests
         Resources<Observation>(bundle).Single(o => o.Code.Coding.Any(c => c.System == CodeSystems.Loinc && c.Code == loinc));
 
     [Fact]
-    public void Bundle_IsTransactionWithUrnUuidPostEntries()
+    public void Bundle_IsTransactionWithUrnUuidEntries()
     {
         var bundle = MapSample("oru_r01_cbc_abnormal.hl7").Bundle;
 
@@ -37,14 +37,14 @@ public class OruR01MapperTests
         Assert.Equal(
             ["Patient", "Practitioner", "DiagnosticReport", "Observation", "Observation", "Observation"],
             bundle.Entry.Select(e => e.Resource.TypeName));
+        // Patient and Practitioner take the injected IDs. The rest get IDs calculated from their identifiers,
+        // with fullUrl urn:uuid:<that id>.
         Assert.Equal(
-            Enumerable.Range(1, 6).Select(i => $"urn:uuid:00000000-0000-0000-0000-{i:D12}"),
-            bundle.Entry.Select(e => e.FullUrl));
-        Assert.All(bundle.Entry, e =>
-        {
-            Assert.Equal(Bundle.HTTPVerb.POST, e.Request.Method);
-            Assert.Equal(e.Resource.TypeName, e.Request.Url);
-        });
+            ["urn:uuid:00000000-0000-0000-0000-000000000001", "urn:uuid:00000000-0000-0000-0000-000000000002"],
+            bundle.Entry.Take(2).Select(e => e.FullUrl));
+        Assert.All(bundle.Entry.Skip(2), e => Assert.Equal($"urn:uuid:{e.Resource.Id}", e.FullUrl));
+        // Each URL starts with its resource type, whether it's "Patient" (POST) or "Observation?identifier=..." (PUT).
+        Assert.All(bundle.Entry, e => Assert.StartsWith(e.Resource.TypeName, e.Request.Url));
     }
 
     [Fact]
@@ -152,7 +152,8 @@ public class OruR01MapperTests
             [("PLAC", "urn:hl7v2:placer:SYNTH_HOSP", "ORD1002"), ("FILL", "urn:hl7v2:filler:SYNTH_LAB", "LAB5002")],
             report.Identifier.Select(i => (i.Type.Coding.Single().Code, i.System, i.Value)));
 
-        var observationUrls = bundle.Entry.Where(e => e.Resource is Observation).Select(e => e.FullUrl).ToList();
+        // Observations are written by ID, so the report links to them as Observation/<id>.
+        var observationUrls = bundle.Entry.Where(e => e.Resource is Observation).Select(e => $"Observation/{e.Resource.Id}").ToList();
         Assert.Equal(3, report.Result.Count);
         Assert.Equal(observationUrls, report.Result.Select(r => r.Reference));
 

@@ -45,7 +45,10 @@ public sealed class FhirServerClient
 
         if (status is < 200 or > 299 || resource is not Bundle response)
         {
-            throw new FhirServerException(status, OutcomeIssue.From(resource as OperationOutcome), body);
+            var issues = OutcomeIssue.From(resource as OperationOutcome);
+            // 412: a conditional write's identifier search matched more than one resource.
+            var summary = status == 412 ? TransactionResponse.DescribePreconditionFailure(bundle, issues) : null;
+            throw new FhirServerException(status, issues, body, summary);
         }
 
         return TransactionResponse.Parse(response, bundle);
@@ -69,12 +72,32 @@ public sealed class FhirServerClient
         return new ValidationReport(issues.Count(i => i.IsError), issues.Count(i => i.IsWarning), issues);
     }
 
-    private async Task<(int Status, string Body, Resource? Resource)> SendAsync(Uri uri, Resource resource, CancellationToken ct)
+    /// <summary>Reads <c>[base]/Type/id</c>. Throws <see cref="FhirServerException"/> if the read fails.</summary>
+    public async Task<T> ReadAsync<T>(string typeAndId, CancellationToken ct = default) where T : Resource
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, uri)
+        var (status, body, resource) = await SendAsync(new Uri(BaseUrl, typeAndId), null, ct);
+        return status is >= 200 and <= 299 && resource is T result
+            ? result
+            : throw new FhirServerException(status, OutcomeIssue.From(resource as OperationOutcome), body);
+    }
+
+    /// <summary>
+    /// The number of versions of <c>Type/id</c>, from <c>[base]/Type/id/_history</c>. Version IDs aren't
+    /// always numbers (Firely uses GUIDs), so the count is the portable way to say "version 2".
+    /// </summary>
+    public async Task<int> VersionCountAsync(string typeAndId, CancellationToken ct = default)
+    {
+        var history = await ReadAsync<Bundle>($"{typeAndId}/_history", ct);
+        return history.Total ?? history.Entry.Count;
+    }
+
+    private async Task<(int Status, string Body, Resource? Resource)> SendAsync(Uri uri, Resource? resource, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(resource is null ? HttpMethod.Get : HttpMethod.Post, uri);
+        if (resource is not null)
         {
-            Content = new StringContent(FhirJson.Serialize(resource, pretty: false), Encoding.UTF8, FhirJsonMediaType),
-        };
+            request.Content = new StringContent(FhirJson.Serialize(resource, pretty: false), Encoding.UTF8, FhirJsonMediaType);
+        }
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(FhirJsonMediaType));
 
         using var response = await _http.SendAsync(request, ct);

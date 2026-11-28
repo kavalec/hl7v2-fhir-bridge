@@ -48,25 +48,81 @@ public class TransactionResponseTests
         }
         """;
 
+    // The requests those responses answer, by position: a conditional POST, then a conditional PUT.
+    private static Bundle Request(Resource first, Resource second) => new()
+    {
+        Type = Bundle.BundleType.Transaction,
+        Entry =
+        [
+            new() { Resource = first, Request = new() { Method = Bundle.HTTPVerb.POST, Url = first.TypeName } },
+            new() { Resource = second, Request = new() { Method = Bundle.HTTPVerb.PUT, Url = $"{second.TypeName}?identifier=x" } },
+        ],
+    };
+
     [Fact]
     public void AbsoluteLocations()
     {
-        var results = TransactionResponse.Parse(FhirJson.Deserialize<Bundle>(AbsoluteResponse));
+        var results = TransactionResponse.Parse(FhirJson.Deserialize<Bundle>(AbsoluteResponse), Request(new Patient(), new DiagnosticReport()));
 
         Assert.Equal(
-            [("Patient", 201, "Patient/be643cf7", true), ("DiagnosticReport", 200, "DiagnosticReport/e58b42d5", false)],
-            results.Select(r => (r.ResourceType, r.Status, r.ServerId, r.Created)));
+            [
+                ("Patient", "POST", 201, "created", "Patient/be643cf7", "a1975"),
+                ("DiagnosticReport", "PUT", 200, "updated", "DiagnosticReport/e58b42d5", "a94b"),
+            ],
+            results.Select(r => (r.ResourceType, r.Method, r.Status, r.Outcome, r.ServerId, r.Version)));
     }
 
     [Fact]
     public void RelativeLocations()
     {
-        var results = TransactionResponse.Parse(FhirJson.Deserialize<Bundle>(RelativeResponse));
+        var results = TransactionResponse.Parse(FhirJson.Deserialize<Bundle>(RelativeResponse), Request(new Patient(), new Observation()));
 
         Assert.Equal(
-            [("Patient", 201, "Patient/897760"), ("Observation", 200, "Observation/897762")],
-            results.Select(r => (r.ResourceType, r.Status, r.ServerId)));
+            [("Patient", 201, "created", "Patient/897760", "1"), ("Observation", 200, "updated", "Observation/897762", "3")],
+            results.Select(r => (r.ResourceType, r.Status, r.Outcome, r.ServerId, r.Version)));
     }
+
+    [Fact]
+    public void Outcome_PostThatMatched_IsExistingNotUpdated()
+    {
+        // A conditional POST that matches leaves the resource alone, so "updated" would be wrong.
+        var response = FhirJson.Deserialize<Bundle>("""
+            { "resourceType": "Bundle", "type": "transaction-response",
+              "entry": [ { "response": { "status": "200 OK", "location": "Patient/1/_history/4" } } ] }
+            """);
+        var request = new Bundle { Type = Bundle.BundleType.Transaction,
+            Entry = [new() { Resource = new Patient(), Request = new() { Method = Bundle.HTTPVerb.POST, Url = "Patient" } }] };
+
+        var result = TransactionResponse.Parse(response, request).Single();
+        Assert.Equal(("existing", "4"), (result.Outcome, result.Version));
+    }
+
+    [Fact]
+    public void Version_FallsBackToETag()
+    {
+        var response = FhirJson.Deserialize<Bundle>("""
+            { "resourceType": "Bundle", "type": "transaction-response",
+              "entry": [ { "response": { "status": "200", "location": "Observation/9", "etag": "W/\"7\"" } } ] }
+            """);
+
+        Assert.Equal("7", TransactionResponse.Parse(response).Single().Version);
+    }
+
+    [Theory]
+    [InlineData("https://server.fire.ly/r4/Patient/abc/_history/a19752e8-9c63", "a19752e8-9c63")]
+    [InlineData("Patient/897760/_history/2", "2")]
+    [InlineData("Patient/897760", null)]
+    [InlineData(null, null)]
+    public void VersionFromLocation(string? location, string? expected) =>
+        Assert.Equal(expected, TransactionResponse.VersionFromLocation(location));
+
+    [Theory]
+    [InlineData("W/\"2\"", "2")]
+    [InlineData("\"abc\"", "abc")]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    public void VersionFromETag(string? etag, string? expected) =>
+        Assert.Equal(expected, TransactionResponse.VersionFromETag(etag));
 
     [Fact]
     public void MissingLocation_TakesTypeFromRequestByPosition()
@@ -152,6 +208,79 @@ public class FhirServerClientTests
             ex.Issues.Select(i => i.ToString()));
         Assert.Contains("HTTP 500:", ex.Message);
         Assert.Contains("HAPI-0389", ex.Message);
+    }
+
+    // A 412 as a server sends it when a conditional write's search matches more than one resource.
+    private const string PreconditionFailed = """
+        { "resourceType": "OperationOutcome", "issue": [
+          { "severity": "error", "code": "conflict", "diagnostics": "Multiple resources match this search", "expression": ["Bundle.entry[0]"] } ] }
+        """;
+
+    [Fact]
+    public async System.Threading.Tasks.Task Post_412_NamesTheTypeAndIdentifierFromTheEntryIndex()
+    {
+        var handler = new StubHandler(HttpStatusCode.PreconditionFailed, PreconditionFailed);
+
+        var ex = await Assert.ThrowsAsync<FhirServerException>(() => Client(handler).PostTransactionAsync(Transaction()));
+
+        // Entry 0 is the Patient, a conditional create on its MRN.
+        Assert.Equal(412, ex.StatusCode);
+        Assert.StartsWith(
+            "HTTP 412: more than one Patient matches identifier urn:hl7v2:assigning-authority:SYNTH_HOSP|200789.",
+            ex.Message);
+        Assert.Contains("Multiple resources match this search", ex.Message);
+    }
+
+    [Fact]
+    public void Describe412_FindsEntryFromQuotedSearch()
+    {
+        // No entry index, but the server quotes the search it ran.
+        var issues = new[] { new OutcomeIssue("error", "conflict",
+            "Found 2 matches for Patient?identifier=urn:hl7v2:assigning-authority:SYNTH_HOSP|200789", null) };
+
+        Assert.Equal("more than one Patient matches identifier urn:hl7v2:assigning-authority:SYNTH_HOSP|200789",
+            TransactionResponse.DescribePreconditionFailure(Transaction(), issues));
+    }
+
+    [Fact]
+    public void Describe412_FindsConditionalPostToo()
+    {
+        var issues = new[] { new OutcomeIssue("error", "duplicate", "x", "Bundle.entry[1]") };
+
+        Assert.Equal("more than one Practitioner matches identifier http://hl7.org/fhir/sid/us-npi|1234567893",
+            TransactionResponse.DescribePreconditionFailure(Transaction(), issues));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task Post_412_NoMatch_DoesNotClaimMultipleMatches()
+    {
+        // Firely's real answer when a conditional search matches nothing.
+        var handler = new StubHandler(HttpStatusCode.PreconditionFailed, """
+            { "resourceType": "OperationOutcome", "issue": [
+              { "severity": "error", "code": "invalid",
+                "details": { "coding": [ { "system": "http://hl7.org/fhir/dotnet-api-operation-outcome", "code": "5002" } ],
+                             "text": "The search criteria matched no entries." } } ] }
+            """);
+
+        var ex = await Assert.ThrowsAsync<FhirServerException>(() => Client(handler).PostTransactionAsync(Transaction()));
+
+        Assert.StartsWith("HTTP 412: a conditional search matched no resource.", ex.Message);
+        Assert.DoesNotContain("more than one", ex.Message);
+        Assert.Contains("The search criteria matched no entries.", ex.Message);
+    }
+
+    [Fact]
+    public void Describe412_UnidentifiableEntry_ListsCandidates()
+    {
+        var issues = new[] { new OutcomeIssue("error", "conflict", "Precondition failed", null) };
+
+        var message = TransactionResponse.DescribePreconditionFailure(Transaction(), issues);
+
+        // Only the conditional creates (Patient, Practitioner) can match more than one. Writes by ID can't.
+        Assert.Equal(
+            "more than one resource matches the identifier of one of: " +
+            "Patient urn:hl7v2:assigning-authority:SYNTH_HOSP|200789; Practitioner http://hl7.org/fhir/sid/us-npi|1234567893",
+            message);
     }
 
     [Fact]
