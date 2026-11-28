@@ -193,6 +193,33 @@ public class ObservationMapperTests
         Assert.Equal(expected, obs.Status);
     }
 
+    [Theory]
+    [InlineData("L", "Low")]
+    [InlineData("H", "High")]
+    [InlineData("N", "Normal")]
+    [InlineData("A", "Abnormal")]
+    [InlineData("LL", "Critical low")]
+    [InlineData("HH", "Critical high")]
+    public void Interpretation_CommonCodes_GetDisplay(string code, string display)
+    {
+        var (obs, _) = Map($"OBX|1|NM|2345-7^Glucose^LN||95|mg/dL||{code}|||F");
+
+        var coding = Assert.Single(obs.Interpretation).Coding.Single();
+        Assert.Equal(CodeSystems.ObservationInterpretation, coding.System);
+        Assert.Equal(code, coding.Code);
+        Assert.Equal(display, coding.Display);
+    }
+
+    [Fact]
+    public void Interpretation_OtherCode_HasNoDisplay()
+    {
+        var (obs, _) = Map("OBX|1|NM|2345-7^Glucose^LN||95|mg/dL||AA|||F");
+
+        var coding = Assert.Single(obs.Interpretation).Coding.Single();
+        Assert.Equal("AA", coding.Code);
+        Assert.Null(coding.Display);
+    }
+
     [Fact]
     public void Effective_FallsBackToObr7()
     {
@@ -255,5 +282,75 @@ public class PatientMapperTests
 
         Assert.Null(patient.Gender);
         Assert.Empty(context.Warnings);
+    }
+}
+
+public class DiagnosticReportMapperTests
+{
+    private static DiagnosticReport Map(string obrLine, string sendingFacility = "LAB", string receivingFacility = "HOSP",
+        bool withMsh = true)
+    {
+        var message = Hl7Message.Parse(
+            $"MSH|^~\\&|LABSYS|{sendingFacility}|EHR|{receivingFacility}|20261127||ORU^R01|1|P|2.5.1\r" + obrLine);
+        var msh = withMsh ? message.Segments("MSH").Single() : null;
+        return DiagnosticReportMapper.Map(message.Segments("OBR").Single(), msh, new MappingContext());
+    }
+
+    private static Identifier Identifier(DiagnosticReport report, string type) =>
+        report.Identifier.Single(i => i.Type.Coding.Single().Code == type);
+
+    [Fact]
+    public void Identifiers_UseObrNamespace_WhenPresent()
+    {
+        var report = Map("OBR|1|ORD1^EHR_NS|LAB1^LAB_NS|58410-2^CBC^LN");
+
+        Assert.Equal("urn:hl7v2:assigning-authority:EHR_NS", Identifier(report, "PLAC").System);
+        Assert.Equal("urn:hl7v2:assigning-authority:LAB_NS", Identifier(report, "FILL").System);
+    }
+
+    [Fact]
+    public void Identifiers_FallBackToMshFacilities()
+    {
+        var report = Map("OBR|1|ORD1|LAB1|58410-2^CBC^LN", sendingFacility: "SYNTH_LAB", receivingFacility: "SYNTH_HOSP");
+
+        Assert.Equal("urn:hl7v2:placer:SYNTH_HOSP", Identifier(report, "PLAC").System);
+        Assert.Equal("urn:hl7v2:filler:SYNTH_LAB", Identifier(report, "FILL").System);
+    }
+
+    [Fact]
+    public void Identifiers_FallBackToMshHdNamespace()
+    {
+        // MSH-4 and MSH-6 are HD. Only the namespace ID (component 1) is used.
+        var report = Map("OBR|1|ORD1|LAB1|58410-2^CBC^LN",
+            sendingFacility: "SYNTH_LAB^2.16.840.1.113883.1^ISO", receivingFacility: "SYNTH_HOSP^1.2.3^ISO");
+
+        Assert.Equal("urn:hl7v2:placer:SYNTH_HOSP", Identifier(report, "PLAC").System);
+        Assert.Equal("urn:hl7v2:filler:SYNTH_LAB", Identifier(report, "FILL").System);
+    }
+
+    [Fact]
+    public void Identifiers_MixNamespaceAndFallback()
+    {
+        var report = Map("OBR|1|ORD1|LAB1^LAB_NS|58410-2^CBC^LN", receivingFacility: "SYNTH_HOSP");
+
+        Assert.Equal("urn:hl7v2:placer:SYNTH_HOSP", Identifier(report, "PLAC").System);
+        Assert.Equal("urn:hl7v2:assigning-authority:LAB_NS", Identifier(report, "FILL").System);
+    }
+
+    [Fact]
+    public void Identifiers_HaveNoSystem_WhenNamespaceAndFacilityAreEmpty()
+    {
+        var report = Map("OBR|1|ORD1|LAB1|58410-2^CBC^LN", sendingFacility: "", receivingFacility: "");
+
+        Assert.All(report.Identifier, i => Assert.Null(i.System));
+    }
+
+    [Fact]
+    public void Identifiers_HaveNoSystem_WithoutMsh()
+    {
+        var report = Map("OBR|1|ORD1|LAB1|58410-2^CBC^LN", withMsh: false);
+
+        Assert.Equal(2, report.Identifier.Count);
+        Assert.All(report.Identifier, i => Assert.Null(i.System));
     }
 }

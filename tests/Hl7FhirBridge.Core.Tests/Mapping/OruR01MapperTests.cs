@@ -110,6 +110,7 @@ public class OruR01MapperTests
         var interpretation = Assert.Single(hgb.Interpretation).Coding.Single();
         Assert.Equal(CodeSystems.ObservationInterpretation, interpretation.System);
         Assert.Equal("L", interpretation.Code);
+        Assert.Equal("Low", interpretation.Display);
 
         Assert.Equal("2026-11-27T09:00:00-05:00", ((FhirDateTime)hgb.Effective).Value);
     }
@@ -144,9 +145,10 @@ public class OruR01MapperTests
         Assert.Equal(CodeSystems.V2DiagnosticServiceSection, report.Category.Single().Coding.Single().System);
         Assert.Equal("2026-11-27T09:00:00-05:00", ((FhirDateTime)report.Effective).Value);
         Assert.Equal(new DateTimeOffset(2026, 11, 27, 10, 30, 0, TimeSpan.FromHours(-5)), report.Issued);
+        // OBR-2.2 and OBR-3.2 are empty in the sample, so the systems come from MSH-6 and MSH-4.
         Assert.Equal(
-            [("PLAC", "ORD1002"), ("FILL", "LAB5002")],
-            report.Identifier.Select(i => (i.Type.Coding.Single().Code, i.Value)));
+            [("PLAC", "urn:hl7v2:placer:SYNTH_HOSP", "ORD1002"), ("FILL", "urn:hl7v2:filler:SYNTH_LAB", "LAB5002")],
+            report.Identifier.Select(i => (i.Type.Coding.Single().Code, i.System, i.Value)));
 
         var observationUrls = bundle.Entry.Where(e => e.Resource is Observation).Select(e => e.FullUrl).ToList();
         Assert.Equal(3, report.Result.Count);

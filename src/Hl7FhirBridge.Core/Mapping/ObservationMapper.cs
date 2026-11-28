@@ -9,6 +9,17 @@ public static partial class ObservationMapper
 {
     private const string Number = @"[+-]?(?:\d+\.?\d*|\.\d+)";
 
+    // Displays from the v3-ObservationInterpretation code system for the codes labs send most often.
+    private static readonly Dictionary<string, string> InterpretationDisplays = new(StringComparer.Ordinal)
+    {
+        ["L"] = "Low",
+        ["H"] = "High",
+        ["N"] = "Normal",
+        ["A"] = "Abnormal",
+        ["LL"] = "Critical low",
+        ["HH"] = "Critical high",
+    };
+
     [GeneratedRegex($@"^\s*(?<low>{Number})\s*-\s*(?<high>{Number})\s*$")]
     private static partial Regex LowHigh();
 
@@ -45,7 +56,9 @@ public static partial class ObservationMapper
             var code = flag.Value.Trim();
             if (code.Length > 0)
             {
-                observation.Interpretation.Add(new CodeableConcept(CodeSystems.ObservationInterpretation, code));
+                observation.Interpretation.Add(InterpretationDisplays.TryGetValue(code, out var display)
+                    ? V2Types.Concept(CodeSystems.ObservationInterpretation, code, display)
+                    : new CodeableConcept(CodeSystems.ObservationInterpretation, code));
             }
         }
 

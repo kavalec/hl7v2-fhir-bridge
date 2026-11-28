@@ -48,7 +48,7 @@ public sealed class OruR01Mapper(MappingOptions? options = null, Func<Guid>? new
             switch (segment.Name)
             {
                 case "OBR":
-                    report = DiagnosticReportMapper.Map(segment, context);
+                    report = DiagnosticReportMapper.Map(segment, msh, context);
                     report.Subject = subject;
                     obrDateTime = segment.GetField(7);
                     Add(bundle, report);
