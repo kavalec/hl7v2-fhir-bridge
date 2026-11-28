@@ -1,6 +1,6 @@
 # HL7 FHIR Bridge
 
-A .NET 10 bridge that will convert HL7 v2 messages (ADT, ORM, ORU) into FHIR R4 resources using the Firely SDK (`Hl7.Fhir.R4`). The HL7 v2 parser is in place, but nothing is mapped to FHIR yet: `Hl7FhirBridge.Core` holds a dependency-free v2 parser (described below), `Hl7FhirBridge.Cli` prints a message's segments and type, and `Hl7FhirBridge.Core.Tests` covers the parser with inline edge-case messages and the files in `samples/`. **All data in this repository, including every patient, provider, and identifier in `samples/`, is synthetic and does not describe real people.**
+A .NET 10 bridge that will convert HL7 v2 messages (ADT, ORM, ORU) into FHIR R4 resources using the Firely SDK (`Hl7.Fhir.R4`). `Hl7FhirBridge.Core` holds a dependency-free v2 parser and an ORU^R01 to FHIR R4 mapper (both described below). `Hl7FhirBridge.Cli` prints a message's segments and type, or with `--fhir` the mapped Bundle. `Hl7FhirBridge.Core.Tests` covers both with inline edge-case messages and the files in `samples/`. Nothing is sent to a FHIR server yet. **All data in this repository, including every patient, provider, and identifier in `samples/`, is synthetic and does not describe real people.**
 
 ## The HL7 v2 parser
 
@@ -33,3 +33,32 @@ Take an OBX-5 of `Na\S\K ratio`. The sender escaped the `^` because it's literal
 
 - `GetComponent` and `GetSubcomponent` read the first repetition. For repeating fields such as PID-3 with several identifiers, loop over `GetRepetitions(3)`.
 - Hex (`\X..\`) and formatting (`\.br\`, `\H\`) escapes are passed through unchanged for now.
+
+## ORU^R01 to FHIR R4
+
+`OruR01Mapper` turns a parsed ORU^R01 into a FHIR **transaction** Bundle: a Patient from PID, a DiagnosticReport for each OBR, and an Observation for each OBX. Each OBX belongs to the OBR before it. Every entry is `POST <ResourceType>` with a `urn:uuid:` fullUrl, and `subject` and `result` point at those fullUrls, so a server can resolve them inside the transaction. The mapper returns warnings alongside the Bundle instead of failing on data it can't map.
+
+```
+dotnet run --project src/Hl7FhirBridge.Cli -- --fhir samples/oru_r01_cbc_abnormal.hl7
+```
+
+The Bundle JSON goes to stdout and warnings go to stderr.
+
+| File (`Mapping/`) | What it does |
+|---|---|
+| `CodeSystems.cs` | v2 coding-system abbreviations to URIs (`LN`, `SCT`, `UCUM`, `I10`). An unknown one becomes `urn:hl7v2:codesystem:<ABBR>`. |
+| `V2DateTime.cs` | v2 timestamps to FHIR date, dateTime and instant, keeping the precision that was sent. A time with no offset gets the configured zone (default `America/New_York`, DST-aware). |
+| `PatientMapper.cs` | PID-3 identifiers, PID-5 name, PID-7 birth date, PID-8 gender, PID-11 address, PID-13 phone. |
+| `ObservationMapper.cs` | OBX: status, code, value[x] by OBX-2 (NM, ST/TX/FT, CWE/CE), reference range, interpretation, effective time (falling back to OBR-7). |
+| `DiagnosticReportMapper.cs` | OBR: status, code, placer and filler identifiers, effective time and issued. |
+| `OruR01Mapper.cs` | Assembles the Bundle and wires up references. Takes `MappingOptions` and an ID generator (tests pass deterministic GUIDs). |
+| `FhirJson.cs` | FHIR JSON through the Firely SDK's System.Text.Json converters. |
+
+`MappingOptions` sets the default time zone and maps assigning authorities (CX.4, EI.2) to identifier system URIs. An authority that isn't in the map becomes `urn:hl7v2:assigning-authority:<name>`.
+
+### Choices worth knowing
+
+- A v2 time with no seconds (`202611270900`) becomes `09:00:00`, because a FHIR dateTime with a time must include seconds. A date-only value stays a date.
+- OBX-6 units default to UCUM when OBX-6.3 is empty. A named system such as `99LOCAL` is kept as `urn:hl7v2:codesystem:99LOCAL`.
+- An empty PID-8 leaves gender unset. Only a code that is present but unrecognized maps to `unknown`.
+- An empty OBX-3 or OBR-4 leaves `code` null with a warning. FHIR requires `code`, so the Firely validator flags the Bundle, and the tests check that it does.
