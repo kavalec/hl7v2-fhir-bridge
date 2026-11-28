@@ -292,8 +292,8 @@ public class DiagnosticReportMapperTests
     {
         var message = Hl7Message.Parse(
             $"MSH|^~\\&|LABSYS|{sendingFacility}|EHR|{receivingFacility}|20261127||ORU^R01|1|P|2.5.1\r" + obrLine);
-        var msh = withMsh ? message.Segments("MSH").Single() : null;
-        return DiagnosticReportMapper.Map(message.Segments("OBR").Single(), msh, new MappingContext());
+        var facilities = withMsh ? OrderFacilities.ForResult(message.Segments("MSH").Single()) : OrderFacilities.None;
+        return DiagnosticReportMapper.Map(message.Segments("OBR").Single(), facilities, new MappingContext());
     }
 
     private static Identifier Identifier(DiagnosticReport report, string type) =>

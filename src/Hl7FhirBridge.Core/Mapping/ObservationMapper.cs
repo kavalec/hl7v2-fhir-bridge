@@ -152,4 +152,25 @@ public static partial class ObservationMapper
     }
 
     private static decimal Parse(string s) => decimal.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// A stable identifier for one result, used for conditional create: system = the report's filler
+    /// system, value = <c>&lt;filler number&gt;-&lt;OBX-3.1&gt;</c>, plus <c>-&lt;OBX-4&gt;</c> when a sub-ID
+    /// is present. Returns null without a filler system and number, or without an OBX-3 code.
+    /// </summary>
+    public static Identifier? ResultIdentifier(Identifier? filler, Hl7Segment obx)
+    {
+        var code = obx.GetComponent(3, 1).Trim();
+        if (filler?.System is not { Length: > 0 } system || filler.Value is not { Length: > 0 } number || code.Length == 0)
+        {
+            return null;
+        }
+
+        var subId = obx.GetField(4).Trim();
+        return new Identifier
+        {
+            System = system,
+            Value = subId.Length > 0 ? $"{number}-{code}-{subId}" : $"{number}-{code}",
+        };
+    }
 }

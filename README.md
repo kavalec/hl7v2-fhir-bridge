@@ -1,6 +1,6 @@
 # HL7 FHIR Bridge
 
-A .NET 10 bridge that will convert HL7 v2 messages (ADT, ORM, ORU) into FHIR R4 resources using the Firely SDK (`Hl7.Fhir.R4`). `Hl7FhirBridge.Core` holds a dependency-free v2 parser and an ORU^R01 to FHIR R4 mapper (both described below). `Hl7FhirBridge.Cli` prints a message's segments and type, or with `--fhir` the mapped Bundle. `Hl7FhirBridge.Core.Tests` covers both with inline edge-case messages and the files in `samples/`. Nothing is sent to a FHIR server yet. **All data in this repository, including every patient, provider, and identifier in `samples/`, is synthetic and does not describe real people.**
+A .NET 10 bridge that will convert HL7 v2 messages (ADT, ORM, ORU) into FHIR R4 resources using the Firely SDK (`Hl7.Fhir.R4`). `Hl7FhirBridge.Core` holds a dependency-free v2 parser, mappers for ORU^R01 (results) and ORM^O01 (orders), and a small FHIR server client (all described below). `Hl7FhirBridge.Cli` converts a message to a FHIR transaction Bundle, validates it on a server, or posts it. `Hl7FhirBridge.Core.Tests` covers all of it with inline edge-case messages and the files in `samples/`, plus one opt-in test against a live server. **All data in this repository, including every patient, provider, and identifier in `samples/`, is synthetic and does not describe real people.**
 
 ## The HL7 v2 parser
 
@@ -34,27 +34,65 @@ Take an OBX-5 of `Na\S\K ratio`. The sender escaped the `^` because it's literal
 - `GetComponent` and `GetSubcomponent` read the first repetition. For repeating fields such as PID-3 with several identifiers, loop over `GetRepetitions(3)`.
 - Hex (`\X..\`) and formatting (`\.br\`, `\H\`) escapes are passed through unchanged for now.
 
-## ORU^R01 to FHIR R4
+## v2 to FHIR R4
 
-`OruR01Mapper` turns a parsed ORU^R01 into a FHIR **transaction** Bundle: a Patient from PID, a DiagnosticReport for each OBR, and an Observation for each OBX. Each OBX belongs to the OBR before it. Every entry is `POST <ResourceType>` with a `urn:uuid:` fullUrl, and `subject` and `result` point at those fullUrls, so a server can resolve them inside the transaction. The mapper returns warnings alongside the Bundle instead of failing on data it can't map.
+`MessageTypes.Map` reads MSH-9 and picks the mapper. Each one returns a FHIR **transaction** Bundle and a list of warnings. It warns rather than failing on data it can't map.
 
-```
-dotnet run --project src/Hl7FhirBridge.Cli -- --fhir samples/oru_r01_cbc_abnormal.hl7
-```
+| Message | Bundle |
+|---|---|
+| ORU^R01 | Patient (PID), the ordering Practitioner (OBR-16), a DiagnosticReport per OBR, an Observation per OBX. Each OBX belongs to the OBR before it. |
+| ORM^O01 | Patient (PID), and for each ORC + OBR the requesting Practitioner (ORC-12, falling back to OBR-16) and a ServiceRequest. |
 
-The Bundle JSON goes to stdout and warnings go to stderr.
+Every entry is `POST <ResourceType>` with a `urn:uuid:` fullUrl. `subject`, `result` and `requester` point at those fullUrls, so the server resolves them inside the transaction.
+
+### Conditional create
+
+Every entry has `request.ifNoneExist = identifier=<system>|<value>`, so posting the same message twice creates nothing the second time: the server matches the existing resource and answers `200` instead of `201`. FHIR search characters (`\ | , $`) are backslash-escaped, then the whole token is percent-encoded.
+
+| Resource | Matched on |
+|---|---|
+| Patient | its first PID-3 identifier |
+| Practitioner | its NPI (`http://hl7.org/fhir/sid/us-npi`) when XCN.9 or XCN.13 is `NPI`, otherwise its XCN.1 ID with the XCN.9 authority |
+| ServiceRequest | placer order number |
+| DiagnosticReport | filler order number |
+| Observation | a generated identifier: the filler system, with value `<filler number>-<OBX-3 code>`, plus `-<OBX-4>` when there is a sub-ID |
+
+A resource with no identifier that has both a system and a value gets no `ifNoneExist` and a warning, because a new copy is created on every post. The same Practitioner ordering several tests is added only once.
+
+Conditional create never changes a resource that already exists. If a lab resends a report with corrected results (OBX-11 `C`), the existing DiagnosticReport is matched and left as it was. Handling corrections needs conditional update (`PUT <Type>?identifier=...`), which isn't built yet.
+
+### Orders and placer/filler identifiers
+
+`DiagnosticReport.basedOn` is a **logical reference** to the order: `identifier` (the placer number) and `type: ServiceRequest`, with no `reference` string. It stays valid whether or not the ServiceRequest is on the server.
+
+Placer and filler identifiers use OBR/ORC `EI.2` (namespace) through the assigning-authority map when it's present. Otherwise the system is `urn:hl7v2:placer:<facility>` or `urn:hl7v2:filler:<facility>`. The facility depends on which way the message goes, so that an order and its results get the **same** placer system:
+
+| Message | Placer facility | Filler facility |
+|---|---|---|
+| ORM (hospital to lab) | MSH-4 (sending) | MSH-6 (receiving) |
+| ORU (lab to hospital) | MSH-6 (receiving) | MSH-4 (sending) |
+
+ServiceRequest also maps ORC-1 to `status` (NW active, CA or DC revoked, HD on-hold, otherwise unknown), `intent` (always `order`), OBR-27.6 to `priority` (R routine, S stat, A asap) and ORC-9 to `authoredOn`.
+
+### Files
 
 | File (`Mapping/`) | What it does |
 |---|---|
 | `CodeSystems.cs` | v2 coding-system abbreviations to URIs (`LN`, `SCT`, `UCUM`, `I10`). An unknown one becomes `urn:hl7v2:codesystem:<ABBR>`. |
 | `V2DateTime.cs` | v2 timestamps to FHIR date, dateTime and instant, keeping the precision that was sent. A time with no offset gets the configured zone (default `America/New_York`, DST-aware). |
 | `PatientMapper.cs` | PID-3 identifiers, PID-5 name, PID-7 birth date, PID-8 gender, PID-11 address, PID-13 phone. |
-| `ObservationMapper.cs` | OBX: status, code, value[x] by OBX-2 (NM, ST/TX/FT, CWE/CE), reference range, interpretation, effective time (falling back to OBR-7). |
-| `DiagnosticReportMapper.cs` | OBR: status, code, placer and filler identifiers, effective time and issued. |
-| `OruR01Mapper.cs` | Assembles the Bundle and wires up references. Takes `MappingOptions` and an ID generator (tests pass deterministic GUIDs). |
+| `PractitionerMapper.cs` | XCN to Practitioner: name, and the ID as an NPI or with its assigning authority. |
+| `ObservationMapper.cs` | OBX: status, code, value[x] by OBX-2 (NM, ST/TX/FT, CWE/CE), reference range, interpretation, effective time (falling back to OBR-7), and the result identifier. |
+| `DiagnosticReportMapper.cs` | OBR: status, code, placer and filler identifiers, `basedOn`, effective time and issued. |
+| `ServiceRequestMapper.cs` | ORC + OBR: status, intent, code, priority, authoredOn, placer and filler identifiers, ordering provider. |
+| `OrderIdentifiers.cs` | Placer and filler identifier rules, and which MSH field is which facility. |
+| `ConditionalCreate.cs` | Builds the `ifNoneExist` query. |
+| `TransactionBuilder.cs` | Adds conditional-create entries and handles duplicate identifiers. |
+| `OruR01Mapper.cs`, `OrmO01Mapper.cs` | Assemble each Bundle. Each takes `MappingOptions` and an ID generator (tests pass deterministic GUIDs). |
+| `MessageTypes.cs` | Picks the mapper from MSH-9. |
 | `FhirJson.cs` | FHIR JSON through the Firely SDK's System.Text.Json converters. |
 
-`MappingOptions` sets the default time zone and maps assigning authorities (CX.4, EI.2) to identifier system URIs. An authority that isn't in the map becomes `urn:hl7v2:assigning-authority:<name>`.
+`MappingOptions` sets the default time zone and maps assigning authorities (CX.4, EI.2, XCN.9) to identifier system URIs. An authority that isn't in the map becomes `urn:hl7v2:assigning-authority:<name>`.
 
 ### Choices worth knowing
 
@@ -62,3 +100,35 @@ The Bundle JSON goes to stdout and warnings go to stderr.
 - OBX-6 units default to UCUM when OBX-6.3 is empty. A named system such as `99LOCAL` is kept as `urn:hl7v2:codesystem:99LOCAL`.
 - PID-8 follows the IG's `table-hl70001-to-administrative-gender` map: F, M, O and U map directly, and A (ambiguous) and N (not applicable) map to `other`. An empty PID-8 leaves gender unset. A code outside table 0001 maps to `unknown` with a warning.
 - An empty OBX-3 or OBR-4 leaves `code` null with a warning. FHIR requires `code`, so the Firely validator flags the Bundle, and the tests check that it does.
+
+## Using a FHIR server
+
+```
+dotnet run --project src/Hl7FhirBridge.Cli -- convert  samples/oru_r01_cbc_abnormal.hl7   # print the Bundle
+dotnet run --project src/Hl7FhirBridge.Cli -- validate samples/oru_r01_cbc_abnormal.hl7   # Bundle/$validate
+dotnet run --project src/Hl7FhirBridge.Cli -- post     samples/oru_r01_cbc_abnormal.hl7   # post as a transaction
+dotnet run --project src/Hl7FhirBridge.Cli -- segments samples/oru_r01_cbc_abnormal.hl7   # segment list only
+```
+
+Mapping warnings and the server URL go to stderr, so stdout stays clean JSON or a clean table. `post` prints one row per entry: resource type, status (`201 created` or `200 existing`) and server ID as `Type/id`. Absolute locations (Firely) and relative ones (HAPI) both reduce to `Type/id`. If the server rejects the request, its OperationOutcome issues are printed one per line. `validate` exits with 2 when the server reports errors.
+
+The server URL is chosen in this order:
+
+1. `--server <url>`
+2. the `FHIR_SERVER_URL` environment variable
+3. `FhirServer:BaseUrl` in `src/Hl7FhirBridge.Cli/appsettings.json`
+4. `https://server.fire.ly/r4`
+
+The client (`Server/FhirServerClient.cs`) uses `HttpClient` with `application/fhir+json` rather than Firely's `FhirClient`. That keeps it testable with a stub handler, and it reads an OperationOutcome from any status code, which matters when a server answers a transaction with HTTP 500.
+
+> **Public HAPI (`hapi.fhir.org/baseR4`) currently rejects our ORU Bundles** with HTTP 500. HAPI builds a narrative for each DiagnosticReport, and its template evaluates `result.resource.interpretation.coding[0].display`. That fails because `interpretation` repeats in R4, so it only goes wrong when the interpretation has a display, as ours does. The Bundle is valid: HAPI's own `Bundle/$validate` reports no errors. Use Firely's server, or another one, until HAPI fixes the template.
+
+Public test servers are open to everyone and get reset from time to time. Post only synthetic data.
+
+### Live integration test
+
+One test posts the CBC ORU twice and checks that the second post answers `200` for every entry. It is skipped unless `FHIR_INTEGRATION=1`, so CI never depends on a public server:
+
+```
+FHIR_INTEGRATION=1 dotnet test --filter Category=Integration
+```

@@ -19,7 +19,7 @@ public class OruR01MapperTests
         return () => new Guid($"00000000-0000-0000-0000-{++next:D12}");
     }
 
-    private static OruR01MappingResult MapSample(string fileName) =>
+    private static MappingResult MapSample(string fileName) =>
         new OruR01Mapper(newId: SequentialIds()).Map(LoadSample(fileName));
 
     private static IEnumerable<T> Resources<T>(Bundle bundle) where T : Resource =>
@@ -34,9 +34,11 @@ public class OruR01MapperTests
         var bundle = MapSample("oru_r01_cbc_abnormal.hl7").Bundle;
 
         Assert.Equal(Bundle.BundleType.Transaction, bundle.Type);
-        Assert.Equal(5, bundle.Entry.Count); // Patient, DiagnosticReport, 3 Observations
         Assert.Equal(
-            Enumerable.Range(1, 5).Select(i => $"urn:uuid:00000000-0000-0000-0000-{i:D12}"),
+            ["Patient", "Practitioner", "DiagnosticReport", "Observation", "Observation", "Observation"],
+            bundle.Entry.Select(e => e.Resource.TypeName));
+        Assert.Equal(
+            Enumerable.Range(1, 6).Select(i => $"urn:uuid:00000000-0000-0000-0000-{i:D12}"),
             bundle.Entry.Select(e => e.FullUrl));
         Assert.All(bundle.Entry, e =>
         {

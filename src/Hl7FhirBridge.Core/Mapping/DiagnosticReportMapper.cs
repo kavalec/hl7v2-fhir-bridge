@@ -6,12 +6,12 @@ namespace Hl7FhirBridge.Core.Mapping;
 public static class DiagnosticReportMapper
 {
     /// <param name="obr">The OBR segment.</param>
-    /// <param name="msh">
-    /// The message header. It supplies the identifier system when OBR-2.2 or OBR-3.2 is empty: MSH-6
-    /// (receiving facility) for the placer and MSH-4 (sending facility) for the filler. It can be null.
+    /// <param name="facilities">
+    /// Placer and filler facilities, used for the identifier system when OBR-2.2 or OBR-3.2 is empty.
+    /// For ORU use <see cref="OrderFacilities.ForResult"/>.
     /// </param>
     /// <param name="context">Options and warnings.</param>
-    public static DiagnosticReport Map(Hl7Segment obr, Hl7Segment? msh, MappingContext context)
+    public static DiagnosticReport Map(Hl7Segment obr, OrderFacilities facilities, MappingContext context)
     {
         var setId = obr.GetField(1);
         var where = setId.Length > 0 ? $"OBR[{setId}]" : "OBR";
@@ -30,11 +30,14 @@ public static class DiagnosticReportMapper
 
         if (report.Code is null) context.Warn($"{where}: OBR-4 (universal service identifier) is empty.");
 
-        // ORU^R01 comes from the filler (the lab, MSH-4) and goes to the placer (the ordering system, MSH-6).
-        AddIdentifier(report, obr.Field(2), "PLAC", "Placer Identifier",
-            "urn:hl7v2:placer:", msh?.GetComponent(6, 1) ?? string.Empty, context.Options);
-        AddIdentifier(report, obr.Field(3), "FILL", "Filler Identifier",
-            "urn:hl7v2:filler:", msh?.GetComponent(4, 1) ?? string.Empty, context.Options);
+        var placer = OrderIdentifiers.Placer(obr.Field(2), facilities, context.Options);
+        var filler = OrderIdentifiers.Filler(obr.Field(3), facilities, context.Options);
+        if (placer is not null)
+        {
+            report.Identifier.Add(placer);
+            report.BasedOn.Add(BasedOn(placer));
+        }
+        if (filler is not null) report.Identifier.Add(filler);
 
         var observed = obr.GetField(7);
         if (observed.Length > 0)
@@ -55,24 +58,13 @@ public static class DiagnosticReportMapper
     }
 
     /// <summary>
-    /// EI: .1 entity identifier, .2 namespace ID. The system comes from the namespace through the
-    /// assigning-authority map when .2 is present. Otherwise it is <paramref name="fallbackPrefix"/> plus the
-    /// MSH facility, and it is left unset when that facility is empty too.
+    /// A logical reference to the order: identifier and type, but no reference string. It stays valid
+    /// whether or not the ServiceRequest exists on the server.
     /// </summary>
-    private static void AddIdentifier(DiagnosticReport report, Hl7Field field, string typeCode, string typeDisplay,
-        string fallbackPrefix, string fallbackFacility, MappingOptions options)
-    {
-        var ei = field.Repetitions.FirstOrDefault();
-        var value = ei?.GetComponent(1) ?? string.Empty;
-        if (value.Length == 0) return;
+    internal static ResourceReference BasedOn(Identifier placer) =>
+        new() { Type = "ServiceRequest", Identifier = (Identifier)placer.DeepCopy() };
 
-        var facility = fallbackFacility.Trim();
-        report.Identifier.Add(new Identifier
-        {
-            Value = value,
-            System = options.IdentifierSystemFor(ei!.GetComponent(2))
-                     ?? (facility.Length > 0 ? fallbackPrefix + facility : null),
-            Type = V2Types.Concept(CodeSystems.V2IdentifierType, typeCode, typeDisplay),
-        });
-    }
+    /// <summary>The filler identifier, which identifies the report for conditional create.</summary>
+    public static Identifier? FillerIdentifier(DiagnosticReport report) =>
+        report.Identifier.FirstOrDefault(i => i.Type?.Coding.Any(c => c.Code == "FILL") == true);
 }

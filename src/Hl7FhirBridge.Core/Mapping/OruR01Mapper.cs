@@ -2,81 +2,59 @@ using Hl7.Fhir.Model;
 
 namespace Hl7FhirBridge.Core.Mapping;
 
-public sealed record OruR01MappingResult(Bundle Bundle, IReadOnlyList<string> Warnings);
-
 /// <summary>
-/// ORU^R01 to a FHIR transaction Bundle: one Patient (from the first PID), one DiagnosticReport per OBR,
-/// and one Observation per OBX. Each OBX belongs to the OBR before it. References use the entries'
-/// <c>urn:uuid</c> fullUrls, so the server resolves them when it processes the transaction.
+/// ORU^R01 to a FHIR transaction Bundle: a Patient (from the first PID), the ordering Practitioner from
+/// each OBR-16, a DiagnosticReport per OBR and an Observation per OBX. Each OBX belongs to the OBR before
+/// it. Every entry is a conditional create, so posting the same message twice creates nothing new.
 /// </summary>
 public sealed class OruR01Mapper(MappingOptions? options = null, Func<Guid>? newId = null)
 {
     private readonly MappingOptions _options = options ?? new MappingOptions();
     private readonly Func<Guid> _newId = newId ?? Guid.NewGuid;
 
-    public OruR01MappingResult Map(Hl7Message message)
+    public MappingResult Map(Hl7Message message)
     {
-        ArgumentNullException.ThrowIfNull(message);
-
-        var msh = message.Segments("MSH").FirstOrDefault()
-            ?? throw new ArgumentException("The message has no MSH segment.", nameof(message));
-        var type = msh.Field(9).Repetitions.FirstOrDefault() ?? Hl7Repetition.Empty;
-        if (type.GetComponent(1) != "ORU" || type.GetComponent(2) != "R01")
-        {
-            throw new ArgumentException($"Expected an ORU^R01 message but MSH-9 is '{message.MessageType}'.", nameof(message));
-        }
+        var msh = MessageTypes.Require(message, "ORU", "R01");
+        var facilities = OrderFacilities.ForResult(msh);
 
         var context = new MappingContext(_options);
-        var bundle = new Bundle { Type = Bundle.BundleType.Transaction };
-
-        var pids = message.Segments("PID");
-        ResourceReference? subject = null;
-        if (pids.Count == 0)
-        {
-            context.Warn("No PID segment, so the resources have no subject.");
-        }
-        else
-        {
-            if (pids.Count > 1) context.Warn($"{pids.Count} PID segments found. Only the first was mapped.");
-            subject = new ResourceReference(Add(bundle, PatientMapper.Map(pids[0], context)));
-        }
+        var builder = new TransactionBuilder(_newId, context);
+        var subject = MessageTypes.AddPatient(message, builder, context);
 
         DiagnosticReport? report = null;
+        Identifier? filler = null;
         var obrDateTime = string.Empty;
         foreach (var segment in message.AllSegments)
         {
             switch (segment.Name)
             {
                 case "OBR":
-                    report = DiagnosticReportMapper.Map(segment, msh, context);
+                    // There is no ServiceRequest in an ORU, so nothing references the ordering
+                    // Practitioner. It is still sent so that the provider exists on the server.
+                    if (PractitionerMapper.FirstProvider(segment.Field(16)) is { } xcn
+                        && PractitionerMapper.Map(xcn, _options) is { } orderer)
+                    {
+                        builder.Add(orderer, orderer.Identifier.FirstOrDefault(), reuseIfSameIdentifier: true);
+                    }
+
+                    report = DiagnosticReportMapper.Map(segment, facilities, context);
                     report.Subject = subject;
+                    filler = DiagnosticReportMapper.FillerIdentifier(report);
                     obrDateTime = segment.GetField(7);
-                    Add(bundle, report);
+                    builder.Add(report, filler);
                     break;
 
                 case "OBX":
                     var observation = ObservationMapper.Map(segment, obrDateTime, context);
                     observation.Subject = subject;
-                    var fullUrl = Add(bundle, observation);
+                    if (ObservationMapper.ResultIdentifier(filler, segment) is { } id) observation.Identifier.Add(id);
+                    var fullUrl = builder.Add(observation, observation.Identifier.FirstOrDefault());
                     if (report is null) context.Warn($"OBX[{segment.GetField(1)}] comes before any OBR, so no DiagnosticReport lists it.");
                     else report.Result.Add(new ResourceReference(fullUrl));
                     break;
             }
         }
 
-        return new OruR01MappingResult(bundle, context.Warnings);
-    }
-
-    /// <summary>Adds a POST entry and returns its fullUrl.</summary>
-    private string Add(Bundle bundle, Resource resource)
-    {
-        var fullUrl = $"urn:uuid:{_newId()}";
-        bundle.Entry.Add(new Bundle.EntryComponent
-        {
-            FullUrl = fullUrl,
-            Resource = resource,
-            Request = new Bundle.RequestComponent { Method = Bundle.HTTPVerb.POST, Url = resource.TypeName },
-        });
-        return fullUrl;
+        return new MappingResult(builder.Bundle, context.Warnings);
     }
 }
